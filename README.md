@@ -3,7 +3,7 @@
 > **EN —** Streaming pipeline for a fictional Senegalese mobile money fintech: synthetic
 > transactions → Kafka → Spark Structured Streaming → explainable fraud rules, per-minute KPIs and
 > alerts in PostgreSQL, live Grafana dashboard; a daily PySpark batch on the Parquet archive feeds a
-> compliance report in Power BI. **Work in progress: phases 0 to 4 of 0–9 done (design, infrastructure, data generator, first Spark consumer, stateless rules R2 and R3); next: windowed rule R1 and per-minute KPIs.**
+> compliance report in Power BI. **Work in progress: phases 0 to 5 of 0–9 done (design, infrastructure, data generator, first Spark consumer, stateless rules R2 and R3, windowed rule R1 and per-minute KPIs with a watermark); next: robustness (dead letter queue, Parquet archive).**
 
 > ⚠️ **Données 100 % fictives.** SenPay est une fintech **fictive** ; aucune marque réelle n'est
 > utilisée. Les identifiants (`U-000123`, `M-0042`, `A-0137`) ne ressemblent pas à des numéros de
@@ -42,8 +42,9 @@ flowchart LR
     class gen,tx,dl,pg,sss enplace;
 ```
 
-En vert : ce qui est en place à la fin de la phase 4 (le job Spark lit, valide, écrit en base et
-applique les règles R2 et R3 ; fenêtres, `dead_letter` et archive Parquet viennent ensuite). Deux profils Docker Compose, jamais lancés
+En vert : ce qui est en place à la fin de la phase 5 (le job Spark lit, valide, écrit en base,
+applique R2 et R3, puis R1 et les indicateurs par minute en fenêtres avec watermark ;
+`dead_letter` et archive Parquet viennent ensuite). Deux profils Docker Compose, jamais lancés
 ensemble : `streaming` (Kafka, PostgreSQL et le générateur lancé sur l'hôte, puis Spark, Grafana)
 et `batch` (PostgreSQL, puis Airflow et Spark batch).
 
@@ -56,7 +57,7 @@ et `batch` (PostgreSQL, puis Airflow et Spark batch).
 | 2 | Générateur : horloge simulée, anomalies injectées, vérité terrain, retards, messages invalides | ✅ |
 | 3 | Premier consommateur Spark : lecture, validation, écriture idempotente en base | ✅ |
 | 4 | Règles sans état : montant anormal, gros montant de nuit | ✅ |
-| 5 | Fenêtres : rafale, indicateurs par minute, watermark | — |
+| 5 | Fenêtres : rafale, indicateurs par minute, watermark | ✅ |
 | 6 | Robustesse : checkpoints, dead letter queue, archive Parquet | — |
 | 7 | Batch PySpark quotidien et DAG Airflow | — |
 | 8 | Grafana et rapport Power BI | — |
@@ -231,6 +232,54 @@ Le job applique deux règles **sans état** à chaque micro-batch, en expression
   même montant, plus d'alerte, transaction en base en 5,3 s.
 - Ces chiffres valident la cohérence du système, pas son efficacité sur de vraies fraudes.
 
+## Rafale R1 et indicateurs par minute (phase 5)
+
+Le job lance maintenant **trois requêtes** sur la même lecture du topic :
+
+| Requête | Ce qu'elle fait | Pourquoi une requête à part |
+|---|---|---|
+| `raw` | validation, `transactions`, règles R2 et R3 (inchangée depuis la phase 4) | sans état : chaque lot se traite seul |
+| `r1` | TRANSFER par client sur une fenêtre glissante de 2 min, pas de 30 s, watermark de 10 min, mode `update` → alerte R1 si plus de 5 transferts | agrégation **avec état** : elle doit garder les fenêtres ouvertes d'un lot à l'autre, ce que `foreachBatch` sans état ne sait pas faire |
+| `kpi` | transactions valides par minute, région et canal, même watermark → `kpi_minute` | autre agrégation avec état, à d'autres clés et une autre fenêtre |
+
+- Chaque requête a son checkpoint (`raw/`, `r1/`, `kpi/`) et son pool du planificateur FAIR,
+  pour qu'un long lot de l'une ne bloque pas les autres. Une requête arrêtée arrête tout le job.
+- R1 est écrit en **upsert monotone** : la première détection (`detected_at`) est gardée, le
+  compteur ne peut que monter quand la rafale grossit (`last_updated_at`), un rejeu ancien est
+  sans effet. `kpi_minute` ne peut que grossir (retards dans le watermark).
+- Les paramètres qui façonnent l'état (fenêtres, watermark, partitions) sont empreints dans le
+  checkpoint : s'ils changent, le job s'arrête et demande `make reset`.
+
+**Run C de référence** (28/11/2026, graine 43, une journée simulée à `--speed 60`, 24 min, job allumé) :
+
+| Règle | Rappel | Alertes : vrais / faux positifs | Précision | Latence n / médiane / p95 / max |
+|---|---|---|---|---|
+| R1 – rafale | **17/17 (100 %)** | 58 : 58 / 0 (5 alertes grossies) | 100 % | 58 / 4,72 s / **5,96 s** / 6,63 s |
+| R2 – montant anormal | **59/59 (100 %)** | 224 : 78 / 146 | 34,8 % | 224 / 5,68 s / **8,43 s** / 10,67 s |
+| R3 – nuit et gros montant | **17/17 (100 %)** | 17 : 17 / 0 | 100 % | 17 / 6,70 s / **8,67 s** / 10,21 s |
+
+| Contrôle | Résultat |
+|---|---|
+| `kpi_minute` contre les transactions en base (sans watermark) | vérité 30 371, flux 30 333 : **écart 38 ≤ 47 événements très en retard**, 0 fenêtre surcomptée |
+| Durée des lots (médiane / max) | raw 2,89 s / 7,45 s ; r1 0,90 s / 2,69 s ; kpi 1,17 s / 3,22 s |
+| Débit de raw en rattrapage (run A, 30 530 messages, démarrage du job compris) | **634,6 msg/s** (7 lots en 48,1 s) |
+| Rejeu (SIGKILL, commits retirés dans `r1/` et `kpi/`, relance) | contenu de `alerts`, `kpi_minute` et des bilans identique à un run sans interruption ; Spark ne rejoue que le dernier lot (2 213 fenêtres pour kpi, 3 pour r1) ; 0 doublon, 0 erreur |
+
+**Limites de ces chiffres**
+
+- **Précision de R1 à 100 % : un effet de construction.** Les presque-rafales du trafic près
+  des seuils sont plafonnées à 5 transferts, juste sous le seuil. Distribution publiée (run C,
+  expéditeurs hors épisode de rafale, maximum de TRANSFER dans une même fenêtre) : ≤ 3 : 5 749 ;
+  4 : 0 ; 5 : 21 ; 6 et plus : 0. Sur de vraies données, R1 aurait des faux positifs.
+- **L'écart de `kpi_minute` n'est pas déterministe d'un run à l'autre** : 33 puis 38 pour la
+  même graine (27 et 28/11/2026). Qu'un événement très en retard soit jeté dépend du découpage
+  en lots, donc du temps réel : le watermark appliqué à un lot vient des lots déjà terminés.
+  L'invariant tient (jamais de surcompte, écart ≤ très en retard) ; la valeur exacte varie.
+- **Le maximum de latence de R2 et R3 dépasse 10 s** (10,67 s et 10,21 s) ; le p95 reste sous
+  la cible. Deux lots raw de plus de 5 s, avec peu de messages, coïncident avec un processeur
+  saturé (trois requêtes sur 4 cœurs) ; la cause exacte n'est pas prouvée.
+- Mémoire du job proche de sa limite (voir plus bas) : décision au début de la phase 6.
+
 ## Lancer le projet
 
 Prérequis : Docker, [uv](https://docs.astral.sh/uv/), make, et un JDK 17 pour les tests Spark sur
@@ -271,7 +320,9 @@ d'envoi p50 5 ms, p95 12 ms. Kafka tient dans son budget : pas besoin du plan B 
 Job Spark (phase 3, 26/11/2026) : **1 731 MiB au pic** (lot de 5 000 messages) sur une limite de
 3 Go, ≈ 820 à 900 MiB au repos ; avec Kafka et PostgreSQL, ≈ 2,2 Go au pic pour le profil
 `streaming`. Avec les règles R2 et R3 (phase 4, run de 24 min en direct) : **1 951 MiB au pic**
-(`memory.peak`), ≈ 2,8 Go pour le profil `streaming`.
+(`memory.peak`), ≈ 2,8 Go pour le profil `streaming`. Avec les trois requêtes de la phase 5 :
+**2 955 MiB au pic, soit 96 % de la limite de 3 Go** (mémoire anonyme, essentiellement la JVM) ;
+la limite sera revue au début de la phase 6.
 Protocole et détail : [docs/memoire.md](docs/memoire.md).
 
 ## Licence

@@ -1,8 +1,9 @@
 # Choix techniques
 
 Choix d'implémentation du socle (phase 1), du générateur (phase 2, décisions H1 à H22), du
-premier consommateur Spark (phase 3, décisions I1 à I8) et des règles R2 et R3 (phase 4,
-décisions J1 à J12), en complément du cadrage de la phase 0 (décisions F1 à F22).
+premier consommateur Spark (phase 3, décisions I1 à I8), des règles R2 et R3 (phase 4,
+décisions J1 à J12) et de R1 avec les indicateurs par minute (phase 5), en complément du cadrage
+de la phase 0 (décisions F1 à F22).
 
 ## PostgreSQL
 
@@ -150,3 +151,20 @@ Choix d'implémentation de la phase 4 :
 | Le journal du job signale un lot rejoué (« bilan d'origine conservé ») | Un rejeu se voit sans aller lire la base |
 | Pas de `CHECK (processed_at >= started_at)` sur `stream_batches` ; `make stream-report` signale les lots de durée négative | `started_at` vient de l'horloge du driver Spark, `processed_at` de celle de PostgreSQL : un écart entre les deux ne doit jamais faire échouer la fusion d'un lot |
 | `tomli` aussi en dépendance de dev sur l'hôte | Le second passage de mypy (Python 3.10) doit résoudre `import tomli` |
+
+## R1 et indicateurs par minute (phase 5)
+
+| Choix | Pourquoi |
+|---|---|
+| **Trois requêtes** de streaming (`raw`, `r1`, `kpi`) sur la même définition de lecture, au lieu d'une | R1 et `kpi_minute` sont des agrégations par fenêtre **avec état** (fenêtres ouvertes d'un lot à l'autre, watermark) ; le `foreachBatch` de `raw` est sans état et le reste. Chaque requête exécute son propre plan : trois lectures de Kafka, trois validations, trois checkpoints (`raw/`, `r1/`, `kpi/`). Le code est factorisé, pas le calcul |
+| Planificateur **FAIR**, un pool par requête (`setLocalProperty("spark.scheduler.pool", …)` juste avant chaque `start()`) ; mode et pools journalisés au démarrage | En FIFO, un long lot d'une requête retarde les autres dans le même contexte Spark. La requête garde la propriété du fil qui la démarre ; le journal de Spark montre les tâches de chaque requête dans son pool |
+| `awaitAnyTermination()` : une requête arrêtée arrête tout le job, code de sortie ≠ 0 | Un job à moitié vivant (raw qui écrit, r1 arrêtée) passerait inaperçu |
+| **Tables de transit séparées** (`alerts_r1_staging`, `kpi_minute_staging`) et bilan `agg_batches` identifié par **`(query_name, batch_id)`** | Chaque requête numérote ses lots à partir de 0 : un bilan ou une purge indexés sur `batch_id` seul mélangeraient les requêtes |
+| **Upsert monotone de R1** : insertion avec `detected_at = clock_timestamp()` et `last_updated_at = NULL` ; `ON CONFLICT DO UPDATE SET details, last_updated_at` seulement si le nouveau `nb_transferts` dépasse l'ancien ; le `SET` ne touche jamais `detected_at`, `ingested_at`, `window_start`, `window_end` | Contrairement à `DO NOTHING`, **`DO UPDATE` déclenche le trigger** `alerts_detected_at_immuable` : il reste silencieux tant que `detected_at` ne change pas. La condition « plus grand » rend l'écriture idempotente : un rejeu ancien ne fait jamais reculer le compteur |
+| `last_updated_at` `NULL` = rafale jamais grossie depuis sa première détection | Une alerte R1 se lit sans historique : grossie ou non, et quand pour la dernière fois |
+| `kpi_minute` en upsert sur sa clé, avec la garde « seulement si le compte augmente » et `updated_at = clock_timestamp()` | Une fenêtre ne peut que grossir (événements en retard dans le watermark) ; `updated_at` montre les mises à jour tardives |
+| **Lot rejoué exécuté** (`count()`) sans rien écrire, quand son bilan existe déjà | Constaté au premier rejeu : sauter le lot sans exécuter le DataFrame laisse l'agrégation avec état sans validation, et Spark arrête la requête (`STATE_STORE_COMMIT_VALIDATION_FAILED`, « Not all StateStores committed for batch 7 ») |
+| **Tolérance réelle du watermark** documentée : le watermark appliqué à un lot vient des lots déjà terminés | Constaté (commits de `kpi/`, lots 297 à 299) : un retardataire de 20 min, arrivé dans le lot qui suit celui qui a fait avancer le watermark, a été compté. La tolérance peut dépasser le watermark d'un ou deux déclenchements ; jamais de surcompte. Le contrôle de `kpi_minute` vérifie seulement écart ≤ nombre d'événements très en retard |
+| **Spark ne rejoue que le dernier lot** du journal des offsets | Constaté : après retrait de trois commits, « Batch completion log latest batch id is 0, which is not trailing batchid 3 by one », puis « Resuming at batch 3 ». Les lots précédents sont déjà intégrés à l'état et en base ; le contenu final est identique à un run sans interruption |
+| **Empreinte des paramètres d'état** (fenêtre et pas de R1, fenêtre de kpi, watermark, `spark.sql.shuffle.partitions`) écrite dans `r1/` et `kpi/` au premier démarrage ; si elle change : arrêt, « paramètres de fenêtre modifiés : make reset » | Ces paramètres façonnent l'état stocké dans le checkpoint ; le seuil de R1, qui ne filtre que la sortie, n'en fait pas partie |
+| Contrôle de `kpi_minute` (`scripts/sql/kpi_check.sql`, `check_kpi`) : vérité = transactions en base, agrégées par minute sans watermark | Attendu : aucune fenêtre surcomptée, écart ≤ événements très en retard du run. Compté dans le code de sortie de `make stream-report` |

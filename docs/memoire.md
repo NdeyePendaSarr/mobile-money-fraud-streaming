@@ -1,4 +1,4 @@
-# Mémoire mesurée (phases 1, 3 et 4)
+# Mémoire mesurée (phases 1, 3, 4 et 5)
 
 Mesure du socle (profil `streaming` : Kafka + PostgreSQL) avec `docker stats`, pour vérifier le
 budget du PRD §8.4 avant d'ajouter Spark. Machine : portable Windows 11, i7-1355U, 15,6 Go de RAM,
@@ -101,3 +101,38 @@ seconde (461 relevés).
   coup et l'exécuteur Spark, qui n'avait plus de contact avec son ordonnanceur, s'est arrêté
   (60 battements de cœur perdus). Les mesures ci-dessus viennent du second run C, mené avec une
   demande « rester éveillé » à Windows pendant la durée du run, sans aucun trou dans le relevé.
+
+## Phase 5 : trois requêtes, R1 et indicateurs par minute (28/11/2026)
+
+Même scénario qu'en phase 4 (run A en arriéré, interrompu par un SIGKILL puis relancé, puis
+run C en direct, 24 min, job allumé, veille bloquée), avec les trois requêtes `raw`, `r1` et
+`kpi` dans le même conteneur (driver 2 Go, limite 3 Go). `docker stats` relevé en continu
+pendant le run C (473 relevés, sans trou) ; `memory.peak` et `memory.stat` lus dans le cgroup
+du conteneur à la fin du run C.
+
+| Conteneur | Min | Max | `memory.peak` |
+|---|---|---|---|
+| `spark-streaming` | 1 656 MiB | 2 919 MiB | **2 955 MiB (96 % de la limite de 3 Go)** |
+| `kafka` | 327 MiB | 810 MiB | — |
+| `postgres` | 54 MiB | 72 MiB | — |
+
+Décomposition du cgroup du job à la fin du run C (`memory.current` 2 929 MiB) :
+
+| `memory.stat` | MiB | Détail |
+|---|---|---|
+| `anon` | **2 827** | RSS de `java` **2 708 MiB** pour un tas plafonné à 2 Go (`-Xmx2g`), soit ≈ 700 MiB hors tas ; `python3` (pilote PySpark) 135 MiB |
+| `file` | 73 | cache de pages (récupérable) |
+| `kernel` | 29 | dont piles 5 MiB, slab 17 MiB |
+
+- **La mémoire monte pendant tout le run**, de ≈ 1,7 GiB au début du run C à ≈ 2,9 GiB à la fin,
+  sans redescendre. Elle est presque entièrement anonyme, donc non récupérable par le noyau :
+  la marge avant un arrêt pour manque de mémoire (OOM, code 137) n'est plus que de ≈ 120 MiB
+  au pic (limite de 3 072 MiB).
+- Par rapport à la phase 4 (1 951 MiB au pic), ≈ 1 Go de plus. Hypothèse (non vérifiée) : avec
+  trois requêtes, le tas de la JVM atteint son plafond (`-Xmx2g`), ce qui n'était pas le cas en
+  phase 4 ; l'état des fenêtres (quelques milliers de lignes) ne peut expliquer qu'une faible
+  part de la hausse. À vérifier en phase 6 avec les journaux du GC et `jcmd GC.heap_info`.
+- La part de chaque composante (état, hors tas, tas réellement occupé) n'est pas mesurée : le
+  ramasse-miettes n'est pas journalisé.
+- **Décision reportée au début de la phase 6** : relever `mem_limit`, réduire
+  `spark.driver.memory`, ou réduire l'état, à trancher avec une mesure dédiée.
