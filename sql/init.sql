@@ -134,7 +134,51 @@ create table kpi_minute (
     channel           text        not null check (channel in ('APP', 'USSD', 'AGENT')),
     nb_transactions   integer     not null check (nb_transactions > 0),
     montant_total_xof bigint      not null check (montant_total_xof > 0),
+    -- Phase 5 : heure réelle de la dernière écriture de la fenêtre (clock_timestamp()),
+    -- pour suivre la fraîcheur et les mises à jour tardives (retards dans le watermark)
+    updated_at        timestamptz not null,
     primary key (window_start, region, channel)
+);
+
+-- ---------------------------------------------------------------------------
+-- Phase 5 : transits et bilans des requêtes avec état (r1, kpi).
+-- Chaque requête de streaming numérote ses lots à partir de 0 : les bilans sont
+-- donc identifiés par (query_name, batch_id), et chaque requête a son transit.
+-- ---------------------------------------------------------------------------
+create table alerts_r1_staging (
+    batch_id     bigint      not null,
+    alert_id     text        not null,
+    sender_id    text        not null,
+    severity     text        not null,
+    window_start timestamptz not null,
+    window_end   timestamptz not null,
+    ingested_at  timestamptz not null,
+    details      text        not null       -- JSON en texte, jsonb à la fusion
+);
+
+create index alerts_r1_staging_batch_idx on alerts_r1_staging (batch_id);
+
+create table kpi_minute_staging (
+    batch_id          bigint      not null,
+    window_start      timestamptz not null,
+    region            text        not null,
+    channel           text        not null,
+    nb_transactions   integer     not null,
+    montant_total_xof bigint      not null
+);
+
+create index kpi_minute_staging_batch_idx on kpi_minute_staging (batch_id);
+
+-- Bilan d'un lot des requêtes r1 et kpi, écrit dans la même transaction que
+-- l'upsert ; un lot dont le bilan existe déjà est ignoré (rejeu). Pas de CHECK
+-- entre started_at (horloge du driver) et processed_at (horloge de PostgreSQL).
+create table agg_batches (
+    query_name   text        not null check (query_name in ('r1', 'kpi')),
+    batch_id     bigint      not null check (batch_id >= 0),
+    nb_rows      integer     not null check (nb_rows >= 0),  -- lignes émises par Spark
+    started_at   timestamptz not null,
+    processed_at timestamptz not null,
+    primary key (query_name, batch_id)
 );
 
 -- ---------------------------------------------------------------------------

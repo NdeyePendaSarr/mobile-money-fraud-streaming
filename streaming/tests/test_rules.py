@@ -248,12 +248,22 @@ VALIDE: dict[str, Any] = {
         "hour_end": 5,
         "timezone": "Africa/Dakar",
     },
+    "r1": {"window": "2 minutes", "slide": "30 seconds", "threshold": 5},
+    "kpi": {"window": "1 minute"},
+    "streaming": {"watermark": "10 minutes"},
 }
 
 
 def test_config_du_depot() -> None:
     assert CFG.r2.factor == 10.0 and CFG.r2.floor_xof == 50_000 and CFG.r2.min_history == 5
     assert (CFG.r3.amount_threshold_xof, CFG.r3.hour_start, CFG.r3.hour_end) == (500_000, 1, 5)
+    assert (CFG.r1.window.seconds, CFG.r1.slide.seconds, CFG.r1.threshold) == (120, 30, 5)
+    assert CFG.kpi.window.seconds == 60 and CFG.streaming.watermark.seconds == 600
+
+
+def test_config_valide_acceptee() -> None:
+    # Garde-fou : chaque cas invalide ci-dessous part de cette base, qui doit passer
+    parse_rules_config(VALIDE)
 
 
 @pytest.mark.parametrize(
@@ -267,6 +277,13 @@ def test_config_du_depot() -> None:
         ("r3", "hour_start", 24),
         ("r3", "timezone", "Mars/Olympus"),
         ("r3", "inconnue", 3),  # clé inconnue
+        ("r1", "window", "2 min"),  # format Spark attendu
+        ("r1", "slide", "3 minutes"),  # pas > fenêtre
+        ("r1", "slide", "45 seconds"),  # 120 s n'est pas un multiple de 45 s
+        ("r1", "threshold", 0),
+        ("kpi", "window", "0 minutes"),
+        ("streaming", "watermark", 600),  # durée en texte attendue
+        ("streaming", "watermark", None),  # clé manquante
     ],
 )
 def test_config_invalide_arrete(section: str, cle: str, valeur: object) -> None:

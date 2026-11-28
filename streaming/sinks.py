@@ -35,7 +35,7 @@ import psycopg
 from pyspark.sql import DataFrame
 from pyspark.sql import functions as F
 
-from streaming.rules import ALERT_COLUMNS, apply_rules
+from streaming.rules import ALERT_COLUMNS, KPI_COLUMNS, R1_ALERT_COLUMNS, apply_rules
 from streaming.rules_config import RulesConfig
 from streaming.validation import OUTPUT_COLUMNS, validate
 
@@ -299,3 +299,142 @@ def process_batch(
         if alerts is not None:
             alerts.unpersist()
         validated.unpersist()
+
+
+# --- Phase 5 : requêtes avec état (r1, kpi) ------------------------------------
+# Chaque lot de ces requêtes contient les fenêtres mises à jour (mode update).
+# Écriture : JDBC vers un transit dédié, puis, dans UNE transaction, upsert
+# monotone, purge du transit et bilan agg_batches. Un lot dont le bilan existe
+# déjà (rejeu après un arrêt brutal) est ignoré.
+
+R1_STAGING_TABLE = "alerts_r1_staging"
+KPI_STAGING_TABLE = "kpi_minute_staging"
+
+# Upsert monotone de R1 (phase 0 §3, F17, J7) : première détection conservée,
+# compteur qui ne peut que monter. Le SET ne touche jamais detected_at (trigger),
+# ni ingested_at, window_start, window_end.
+MERGE_R1_SQL = """
+insert into alerts (alert_id, rule_id, transaction_id, sender_id, severity, event_time,
+                    window_start, window_end, ingested_at, details, detected_at,
+                    last_updated_at)
+select alert_id, 'R1', null, sender_id, severity, null,
+       window_start, window_end, ingested_at, details::jsonb, clock_timestamp(), null
+from alerts_r1_staging
+where batch_id = %(batch_id)s
+order by window_start, alert_id
+on conflict (alert_id) do update
+set details         = excluded.details,
+    last_updated_at = clock_timestamp()
+where (excluded.details ->> 'nb_transferts')::int
+    > (alerts.details  ->> 'nb_transferts')::int
+"""
+
+# Upsert de kpi_minute sur sa clé (F18) : une fenêtre ne peut que grossir
+# (événements en retard dans le watermark) ; un rejeu plus ancien est sans effet
+MERGE_KPI_SQL = """
+insert into kpi_minute (window_start, region, channel, nb_transactions,
+                        montant_total_xof, updated_at)
+select window_start, region, channel, nb_transactions, montant_total_xof, clock_timestamp()
+from kpi_minute_staging
+where batch_id = %(batch_id)s
+order by window_start, region, channel
+on conflict (window_start, region, channel) do update
+set nb_transactions   = excluded.nb_transactions,
+    montant_total_xof = excluded.montant_total_xof,
+    updated_at        = clock_timestamp()
+where excluded.nb_transactions > kpi_minute.nb_transactions
+"""
+
+INSERT_AGG_BATCH_SQL = """
+insert into agg_batches (query_name, batch_id, nb_rows, started_at, processed_at)
+values (%(query_name)s, %(batch_id)s, %(nb_rows)s, %(started_at)s, clock_timestamp())
+on conflict (query_name, batch_id) do nothing
+"""
+
+# Requête → (transit, fusion)
+AGG_QUERIES: dict[str, tuple[str, str]] = {
+    "r1": (R1_STAGING_TABLE, MERGE_R1_SQL),
+    "kpi": (KPI_STAGING_TABLE, MERGE_KPI_SQL),
+}
+
+
+@dataclass(frozen=True)
+class AggSummary:
+    """Bilan d'un lot d'une requête avec état."""
+
+    query_name: str
+    batch_id: int
+    nb_rows: int  # lignes (fenêtres) émises par Spark pour ce lot
+    nb_ecrites: int  # lignes insérées ou mises à jour en base
+    replay: bool  # bilan déjà présent : lot ignoré
+
+
+def agg_batch_done(
+    db: psycopg.Connection[tuple[object, ...]], query_name: str, batch_id: int
+) -> bool:
+    row = db.execute(
+        "select 1 from agg_batches where query_name = %s and batch_id = %s",
+        (query_name, batch_id),
+    ).fetchone()
+    return row is not None
+
+
+def merge_agg_batch(
+    db: psycopg.Connection[tuple[object, ...]],
+    query_name: str,
+    batch_id: int,
+    nb_rows: int,
+    started_at: datetime,
+) -> int:
+    """Upsert, purge du transit et bilan dans **une seule** transaction.
+
+    Renvoie le nombre de lignes insérées ou mises à jour.
+    """
+    staging, merge_sql = AGG_QUERIES[query_name]
+    with db.transaction():
+        ecrites = db.execute(merge_sql, {"batch_id": batch_id}).rowcount
+        db.execute(f"delete from {staging} where batch_id = %s", (batch_id,))
+        db.execute(
+            INSERT_AGG_BATCH_SQL,
+            {
+                "query_name": query_name,
+                "batch_id": batch_id,
+                "nb_rows": nb_rows,
+                "started_at": started_at,
+            },
+        )
+    return max(ecrites, 0)
+
+
+def process_agg_batch(
+    rows: DataFrame, batch_id: int, query_name: str, settings: PgSettings
+) -> AggSummary:
+    """Écrit un lot de r1 (alertes, déjà filtrées) ou de kpi (fenêtres) ; idempotent.
+
+    Lot rejoué (bilan déjà présent) : rien n'est écrit, **mais le lot est tout de même
+    exécuté** (``count()``). Sans action, l'agrégation avec état ne tourne pas, ses
+    magasins d'état ne valident pas le lot, et Spark 4.2 arrête la requête
+    (``STATE_STORE_COMMIT_VALIDATION_FAILED``) : constaté au premier rejeu de r1.
+    """
+    started_at = datetime.now(timezone.utc)
+    staging, _ = AGG_QUERIES[query_name]
+    with settings.connect() as db:
+        if agg_batch_done(db, query_name, batch_id):
+            nb_rows = rows.count()  # fait avancer et valider l'état, sans rien écrire
+            return AggSummary(query_name, batch_id, nb_rows, 0, replay=True)
+        db.execute(f"delete from {staging} where batch_id = %s", (batch_id,))
+    lot = rows.persist()
+    try:
+        nb_rows = lot.count()
+        if nb_rows:
+            colonnes = R1_ALERT_COLUMNS if query_name == "r1" else KPI_COLUMNS
+            _write_staging(
+                lot.select(F.lit(batch_id).cast("bigint").alias("batch_id"), *colonnes),
+                staging,
+                settings,
+            )
+        with settings.connect() as db:
+            ecrites = merge_agg_batch(db, query_name, batch_id, nb_rows, started_at)
+        return AggSummary(query_name, batch_id, nb_rows, ecrites, replay=False)
+    finally:
+        lot.unpersist()

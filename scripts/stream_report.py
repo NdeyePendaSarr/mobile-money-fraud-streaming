@@ -31,10 +31,13 @@ import os
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import psycopg
+
+from streaming.rules_config import DEFAULT_RULES_PATH, load_rules_config
 
 # Types d'épisodes que les règles de la phase 4 doivent attraper
 RAPPEL_ATTENDU: tuple[tuple[str, str], ...] = (
@@ -49,9 +52,63 @@ FENETRE = (
 )
 
 DETECTION_QUERIES: dict[str, str] = {
+    # R2 et R3 : vrai positif = transaction de l'alerte dans la vérité terrain (J11)
     "alertes": "select a.rule_id, count(*), count(*) filter (where exists "
     "(select 1 from injected_anomalies i where i.transaction_id = a.transaction_id)) "
-    f"from alerts a where {FENETRE} group by a.rule_id order by a.rule_id",
+    f"from alerts a where a.rule_id in ('R2', 'R3') and {FENETRE} "
+    "group by a.rule_id order by a.rule_id",
+    # R1 : vrai positif = au moins seuil + 1 transferts d'un même épisode RAFALE du client
+    # dans [window_start ; window_end[, recomptés sur les transactions reçues (phase 0 §4)
+    "r1_alertes": "select count(*), count(*) filter (where exists ("
+    "select 1 from injected_anomalies i join transactions t on t.transaction_id = i.transaction_id "
+    "where i.anomaly_type = 'RAFALE' and i.sender_id = a.sender_id "
+    "and t.event_time >= a.window_start and t.event_time < a.window_end "
+    "group by i.anomaly_id having count(*) >= %(seuil)s + 1)), count(a.last_updated_at) "
+    f"from alerts a where a.rule_id = 'R1' and {FENETRE}",
+    # Épisode RAFALE détecté = au moins une alerte R1 vraie positive rattachée à lui
+    "r1_rappel": "select e.anomaly_id, e.sender_id, exists (select 1 from alerts a "
+    "where a.rule_id = 'R1' and a.sender_id = e.sender_id and (select count(*) "
+    "from injected_anomalies i join transactions t on t.transaction_id = i.transaction_id "
+    "where i.anomaly_id = e.anomaly_id and t.event_time >= a.window_start "
+    "and t.event_time < a.window_end) >= %(seuil)s + 1) as detecte "
+    "from (select distinct anomaly_id, sender_id from injected_anomalies "
+    "where anomaly_type = 'RAFALE' and (%(run)s::bigint is null or run_id = %(run)s)) e "
+    "order by e.anomaly_id",
+    # Débit de raw par run : lots raw porteurs de messages démarrés entre le début du run
+    # et le début du run suivant (un arriéré est consommé après la fin de son run)
+    # « suivant » = prochain run, achevé ou non (un run en cours borne le précédent)
+    "debit_runs": "with r as (select run_id, started_at, ended_at, lead(started_at) over "
+    "(order by run_id) as suivant from generator_runs) "
+    "select r.run_id, count(b.batch_id), coalesce(sum(b.nb_lus), 0), "
+    "extract(epoch from max(b.processed_at) - min(b.started_at)) from r "
+    "left join stream_batches b on b.nb_lus > 0 and b.started_at >= r.started_at "
+    "and (r.suivant is null or b.started_at < r.suivant) "
+    "where r.ended_at is not null and (%(run)s::bigint is null or r.run_id = %(run)s) "
+    "group by r.run_id order by r.run_id",
+    # Lots les plus longs par requête (durée = processed_at − started_at)
+    "lots_longs": "select q, batch_id, started_at, duree, nb from (select q, batch_id, "
+    "started_at, duree, nb, row_number() over (partition by q order by duree desc) as rang "
+    "from (select 'raw' as q, batch_id, started_at, "
+    "extract(epoch from processed_at - started_at) as duree, nb_lus as nb from stream_batches "
+    "union all select query_name, batch_id, started_at, "
+    "extract(epoch from processed_at - started_at), nb_rows from agg_batches) b "
+    "where started_at >= coalesce(%(debut)s::timestamptz, '-infinity') "
+    "and started_at < coalesce(%(fin_lots)s::timestamptz, 'infinity')) x "
+    "where rang <= 5 order by q, duree desc",
+    # R1 sur le trafic normal : pour chaque expéditeur hors épisode RAFALE, nombre maximal
+    # de TRANSFER dans une même fenêtre glissante (fenêtres alignées sur le pas, comme Spark)
+    "r1_normal": "with t as (select sender_id, event_time from transactions "
+    "where type = 'TRANSFER' and sender_id not in (select sender_id from injected_anomalies "
+    "where anomaly_type = 'RAFALE') and (%(run)s::bigint is null or event_time >= "
+    "(select sim_start from generator_runs where run_id = %(run)s) and event_time < "
+    "(select sim_end from generator_runs where run_id = %(run)s))), "
+    "w as (select sender_id, date_bin(make_interval(secs => %(pas)s), event_time, "
+    "timestamptz '1970-01-01 00:00:00+00') - k * make_interval(secs => %(pas)s) as ws "
+    "from t cross join generate_series(0, %(nb_fenetres)s - 1) as k), "
+    "c as (select sender_id, ws, count(*) as n from w group by sender_id, ws), "
+    "m as (select sender_id, max(n) as mx from c group by sender_id) "
+    "select count(*) filter (where mx <= 3), count(*) filter (where mx = 4), "
+    "count(*) filter (where mx = 5), count(*) filter (where mx >= 6), count(*) from m",
     "rappel": "select count(distinct i.anomaly_id), count(distinct i.anomaly_id) filter "
     "(where exists (select 1 from alerts a where a.transaction_id = i.transaction_id "
     "and a.rule_id = %(regle)s)) from injected_anomalies i "
@@ -68,13 +125,18 @@ DETECTION_QUERIES: dict[str, str] = {
     # Lots démarrés dans la fenêtre (jusqu'à 1 min après la fin : derniers messages)
     # started_at (horloge du driver) et processed_at (horloge de PostgreSQL) viennent de
     # deux horloges : une durée négative est signalée, jamais bloquante (pas de CHECK)
-    "lots": "select count(*), "
+    # Par requête : raw (stream_batches), r1 et kpi (agg_batches)
+    "lots": "select q, count(*), "
     "percentile_cont(0.5) within group (order by extract(epoch from processed_at - started_at)), "
     "max(extract(epoch from processed_at - started_at)), "
     "count(*) filter (where processed_at < started_at), "
-    "min(extract(epoch from processed_at - started_at)) from stream_batches "
+    "min(extract(epoch from processed_at - started_at)), "
+    "count(*) filter (where processed_at - started_at > interval '5 seconds') from ("
+    "select 'raw' as q, started_at, processed_at from stream_batches union all "
+    "select query_name, started_at, processed_at from agg_batches) b "
     "where started_at >= coalesce(%(debut)s::timestamptz, '-infinity') "
-    "and started_at <= coalesce(%(fin)s::timestamptz + interval '1 minute', 'infinity')",
+    "and started_at < coalesce(%(fin_lots)s::timestamptz, 'infinity') "
+    "group by q order by q",
 }
 
 QUERIES: dict[str, str] = {
@@ -199,6 +261,7 @@ class Fenetre:
     fin: datetime | None
     run_id: int | None
     libelle: str
+    fin_lots: datetime | None = None  # borne (exclue) des lots : début du run suivant
 
 
 def window_for(
@@ -207,16 +270,23 @@ def window_for(
     since: datetime | None,
     until: datetime | None,
 ) -> Fenetre:
-    """Fenêtre du run ``run_id`` (started_at → ended_at), ou bornes données."""
+    """Fenêtre du run ``run_id`` (started_at → ended_at), ou bornes données.
+
+    Les lots d'un run vont jusqu'au début du run suivant (sans borne pour le dernier) :
+    un arriéré est consommé après la fin de son run.
+    """
     if run_id is None:
         libelle = "toute la base" if since is None and until is None else "fenêtre donnée"
-        return Fenetre(since, until, None, libelle)
+        fin_lots = None if until is None else until + timedelta(minutes=1)
+        return Fenetre(since, until, None, libelle, fin_lots)
     row = db.execute(
-        "select started_at, ended_at from generator_runs where run_id = %s", (run_id,)
+        "select started_at, ended_at, (select min(started_at) from generator_runs s "
+        "where s.run_id > r.run_id) from generator_runs r where run_id = %s",
+        (run_id,),
     ).fetchone()
     if row is None:
         raise ValueError(f"run {run_id} absent de generator_runs")
-    return Fenetre(row[0], row[1], run_id, f"run {run_id}")
+    return Fenetre(row[0], row[1], run_id, f"run {run_id}", row[2])
 
 
 def _secondes(value: Any) -> str:
@@ -225,7 +295,12 @@ def _secondes(value: Any) -> str:
 
 def print_detection(db: psycopg.Connection[tuple[Any, ...]], fenetre: Fenetre) -> None:
     """Alertes, vrais et faux positifs, rappel par type attendu, latence, durée des lots."""
-    params: dict[str, Any] = {"debut": fenetre.debut, "fin": fenetre.fin, "run": fenetre.run_id}
+    params: dict[str, Any] = {
+        "debut": fenetre.debut,
+        "fin": fenetre.fin,
+        "run": fenetre.run_id,
+        "fin_lots": fenetre.fin_lots,
+    }
     bornes = f"{fenetre.debut} → {fenetre.fin}" if fenetre.debut or fenetre.fin else "sans borne"
     print(f"\n--- détection : {fenetre.libelle} ({bornes})")
 
@@ -252,14 +327,137 @@ def print_detection(db: psycopg.Connection[tuple[Any, ...]], fenetre: Fenetre) -
         print(
             f"  {regle:<4} {n:>6} | {_secondes(mediane)} | {_secondes(p95)} | {_secondes(maximum)}"
         )
-    lots = db.execute(DETECTION_QUERIES["lots"], params).fetchone()
-    assert lots is not None
-    mediane, maximum = _secondes(lots[1]), _secondes(lots[2])
-    print(f"durée des lots          : n {lots[0]} | médiane {mediane} | max {maximum}")
-    if lots[3]:
+    print_r1(db, params)
+
+    print("durée des lots par requête : n | médiane | max | lots > 5 s")
+    for requete, n, mediane, maximum, negatifs, minimum, longs in db.execute(
+        DETECTION_QUERIES["lots"], params
+    ).fetchall():
+        print(f"  {requete:<4} {n:>6} | {_secondes(mediane)} | {_secondes(maximum)} | {longs}")
+        if negatifs:
+            print(
+                f"  ATTENTION : {negatifs} lot(s) {requete} de durée négative "
+                f"(min {_secondes(minimum)}) : écart entre l'horloge du driver "
+                "et celle de PostgreSQL"
+            )
+    print("5 lots les plus longs par requête : batch_id | started_at | durée | nb_lus ou nb_rows")
+    for requete, batch_id, started_at, duree, nb in db.execute(
+        DETECTION_QUERIES["lots_longs"], params
+    ).fetchall():
+        print(f"  {requete:<4} lot {batch_id:>5} | {started_at} | {_secondes(duree)} | {nb}")
+
+    print("débit de raw par run (lots porteurs de messages) :")
+    for run_id, nb_lots, nb_lus, duree in db.execute(
+        DETECTION_QUERIES["debit_runs"], params
+    ).fetchall():
+        if duree:
+            print(
+                f"  run {run_id} : {nb_lus} messages en {nb_lots} lots / {float(duree):.1f} s "
+                f"= {int(nb_lus) / float(duree):.1f} msg/s"
+            )
+        else:
+            print(f"  run {run_id} : aucun lot porteur de messages")
+
+    print_r1_normal(db, params)
+
+
+def print_r1_normal(db: psycopg.Connection[tuple[Any, ...]], params: Mapping[str, Any]) -> None:
+    """Trafic normal : maximum de TRANSFER par fenêtre de R1, hors épisodes RAFALE."""
+    r1 = load_rules_config(DEFAULT_RULES_PATH).r1
+    p = {
+        **params,
+        "pas": r1.slide.seconds,
+        "nb_fenetres": r1.window.seconds // r1.slide.seconds,
+    }
+    row = db.execute(DETECTION_QUERIES["r1_normal"], p).fetchone()
+    assert row is not None
+    au_plus_3, quatre, cinq, six_et_plus, total = (int(v) for v in row)
+    print(
+        f"R1 sur le trafic normal ({r1.window.text}, pas {r1.slide.text}), max de TRANSFER par "
+        f"fenêtre pour {total} expéditeurs hors RAFALE : ≤ 3 : {au_plus_3} | 4 : {quatre} | "
+        f"5 : {cinq} | ≥ 6 : {six_et_plus}"
+    )
+
+
+def r1_threshold() -> int:
+    """Seuil de R1 lu dans config/rules.toml (vrai positif = au moins seuil + 1 transferts)."""
+    return load_rules_config(DEFAULT_RULES_PATH).r1.threshold
+
+
+def print_r1(db: psycopg.Connection[tuple[Any, ...]], params: Mapping[str, Any]) -> None:
+    """Alertes R1 : vrais et faux positifs, alertes grossies, rappel des épisodes RAFALE."""
+    p = {**params, "seuil": r1_threshold()}
+    row = db.execute(DETECTION_QUERIES["r1_alertes"], p).fetchone()
+    assert row is not None
+    total, vrais, grossies = int(row[0]), int(row[1]), int(row[2])
+    precision = f"{100 * vrais / total:.1f} %" if total else "—"
+    print(
+        f"alertes R1              : {total} | vrais positifs {vrais} | faux positifs "
+        f"{total - vrais} | précision {precision} | grossies (last_updated_at) {grossies}"
+    )
+    episodes = db.execute(DETECTION_QUERIES["r1_rappel"], p).fetchall()
+    detectes = sum(1 for _, _, detecte in episodes if detecte)
+    rappel = f"{100 * detectes / len(episodes):.1f} %" if episodes else "—"
+    print(f"  RAFALE             → R1 : {detectes}/{len(episodes)} épisodes ({rappel})")
+    for anomaly_id, sender_id, detecte in episodes:
+        if not detecte:
+            print(f"    raté : épisode {anomaly_id}, client {sender_id}")
+
+
+# --- Contrôle de kpi_minute (phase 5) ---------------------------------------------
+
+KPI_CHECK_SQL = Path(__file__).with_name("sql") / "kpi_check.sql"
+
+
+@dataclass(frozen=True)
+class KpiCheck:
+    """Résultat de scripts/sql/kpi_check.sql pour un run."""
+
+    run_id: int
+    nb_fenetres_surcomptees: int
+    nb_fenetres_en_ecart: int
+    ecart_nb: int
+    ecart_montant_xof: int
+    nb_verite_total: int
+    nb_flux_total: int
+    nb_very_late: int
+
+    @property
+    def ok(self) -> bool:
+        """Aucune fenêtre surcomptée, et seuls des événements très en retard manquent."""
+        return self.nb_fenetres_surcomptees == 0 and 0 <= self.ecart_nb <= self.nb_very_late
+
+
+def check_kpi(db: psycopg.Connection[tuple[Any, ...]], run_id: int) -> KpiCheck | None:
+    """Compare kpi_minute aux transactions du run ; ``None`` si le run est absent ou inachevé."""
+    row = db.execute(KPI_CHECK_SQL.read_text(encoding="utf-8"), {"run_id": run_id}).fetchone()
+    if row is None or row[6] is None:
+        return None
+    return KpiCheck(run_id, *(int(v) for v in row))
+
+
+def kpi_runs(db: psycopg.Connection[tuple[Any, ...]], run_id: int | None) -> list[KpiCheck]:
+    """Contrôle KPI du run demandé, ou de tous les runs achevés."""
+    if run_id is not None:
+        ids = [run_id]
+    else:
+        ids = [
+            int(r[0])
+            for r in db.execute(
+                "select run_id from generator_runs where ended_at is not null order by run_id"
+            ).fetchall()
+        ]
+    return [c for c in (check_kpi(db, i) for i in ids) if c is not None]
+
+
+def print_kpi(checks: Sequence[KpiCheck]) -> None:
+    print("\n--- contrôle kpi_minute (vérité = transactions en base) par run :")
+    for c in checks:
         print(
-            f"ATTENTION : {lots[3]} lot(s) de durée négative (min {_secondes(lots[4])}) : "
-            "écart entre l'horloge du driver et celle de PostgreSQL"
+            f"  run {c.run_id} : vérité {c.nb_verite_total} | flux {c.nb_flux_total} | "
+            f"écart {c.ecart_nb} (montant {c.ecart_montant_xof} XOF) ≤ très en retard "
+            f"{c.nb_very_late} | fenêtres en écart {c.nb_fenetres_en_ecart} | "
+            f"surcomptées {c.nb_fenetres_surcomptees} → {'OK' if c.ok else 'ÉCHEC'}"
         )
 
 
@@ -288,13 +486,20 @@ def main(argv: Sequence[str] = (), env: Mapping[str, str] = os.environ) -> int:
             report = read_report(db)
             print_report(report)
             print_detection(db, window_for(db, args.run, args.since, args.until))
+            controles_kpi = kpi_runs(db, args.run)
+            print_kpi(controles_kpi)
     except (KeyError, psycopg.OperationalError) as erreur:
         print(f"ÉCHEC : base injoignable ou configuration manquante : {erreur}")
         return 2
     except ValueError as erreur:
         print(f"ÉCHEC : {erreur}")
         return 2
-    ecarts = report.ecarts()
+    ecarts = report.ecarts() + [
+        f"kpi_minute du run {c.run_id} : {c.nb_fenetres_surcomptees} fenêtre(s) surcomptée(s), "
+        f"écart {c.ecart_nb} pour {c.nb_very_late} très en retard"
+        for c in controles_kpi
+        if not c.ok
+    ]
     for ecart in ecarts:
         print(f"ÉCHEC : {ecart}")
     if not ecarts:

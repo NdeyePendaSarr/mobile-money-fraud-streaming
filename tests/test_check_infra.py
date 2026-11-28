@@ -64,10 +64,10 @@ def test_retention_illisible_ou_differente() -> None:
     assert all("retention.ms" in ecart for ecart in ecarts)
 
 
-def test_onze_tables_attendues() -> None:
+def test_quatorze_tables_attendues() -> None:
     # 8 tables du PRD §6.2 + transactions_staging, stream_batches (phase 3)
-    # + alerts_staging (phase 4)
-    assert len(TABLES_ATTENDUES) == 11
+    # + alerts_staging (phase 4) + alerts_r1_staging, kpi_minute_staging, agg_batches (phase 5)
+    assert len(TABLES_ATTENDUES) == 14
 
 
 def test_tables_presentes_et_supplementaires() -> None:

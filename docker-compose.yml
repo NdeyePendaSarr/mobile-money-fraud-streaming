@@ -125,7 +125,8 @@ services:
       SENPAY_PG_USER: ${SENPAY_PG_USER:?SENPAY_PG_USER manquant (copier .env.example en .env)}
       SENPAY_PG_PASSWORD: ${SENPAY_PG_PASSWORD:?SENPAY_PG_PASSWORD manquant (copier .env.example en .env)}
       SENPAY_PG_DB: ${SENPAY_PG_DB:?SENPAY_PG_DB manquant (copier .env.example en .env)}
-      SENPAY_CHECKPOINT_DIR: /opt/spark-checkpoints/transactions
+      # Racine des checkpoints : un sous-dossier par requête (raw/, r1/, kpi/)
+      SENPAY_CHECKPOINT_DIR: /opt/spark-checkpoints
       SENPAY_RULES_CONFIG: /opt/app/config/rules.toml
     volumes:
       # Code du job et seuils des règles en lecture seule ; cache Ivy et checkpoint
@@ -151,6 +152,10 @@ services:
       - spark.sql.session.timeZone=Africa/Dakar
       - --conf
       - spark.ui.enabled=false
+      # Trois requêtes dans le même contexte : FAIR, un pool par requête (fixé dans
+      # le job avant chaque start), pour qu'un long lot de l'une ne bloque pas les autres
+      - --conf
+      - spark.scheduler.mode=FAIR
       - /opt/app/streaming/job.py
 
 volumes:

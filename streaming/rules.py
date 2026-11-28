@@ -25,7 +25,7 @@ from __future__ import annotations
 from pyspark.sql import Column, DataFrame
 from pyspark.sql import functions as F
 
-from streaming.rules_config import R2Config, R3Config
+from streaming.rules_config import KpiConfig, R1Config, R2Config, R3Config
 
 OUTGOING_TYPES = ("TRANSFER", "PAYMENT", "CASH_OUT")
 
@@ -158,3 +158,92 @@ def rule_r3(tx: DataFrame, cfg: R3Config) -> DataFrame:
 def apply_rules(tx: DataFrame, profiles: DataFrame, r2: R2Config, r3: R3Config) -> DataFrame:
     """Alertes R2 et R3 du lot ; une transaction peut déclencher les deux (deux alert_id)."""
     return rule_r2(tx, profiles, r2).unionByName(rule_r3(tx, r3))
+
+
+# --- Phase 5 : agrégations par fenêtre (R1, kpi_minute) -------------------------
+# Ces fonctions s'appliquent aussi bien à un DataFrame statique (tests) qu'à un flux ;
+# dans le job, le flux a reçu withWatermark("event_time", …) avant l'appel.
+
+SEVERITY_R1 = "MOYENNE"
+
+# Colonnes des alertes R1, dans l'ordre de alerts_r1_staging (après batch_id)
+R1_ALERT_COLUMNS: tuple[str, ...] = (
+    "alert_id",
+    "sender_id",
+    "severity",
+    "window_start",
+    "window_end",
+    "ingested_at",
+    "details",
+)
+
+# Colonnes des indicateurs par minute, dans l'ordre de kpi_minute_staging (après batch_id)
+KPI_COLUMNS: tuple[str, ...] = (
+    "window_start",
+    "region",
+    "channel",
+    "nb_transactions",
+    "montant_total_xof",
+)
+
+
+def r1_windows(tx: DataFrame, cfg: R1Config) -> DataFrame:
+    """Transferts par client et par fenêtre glissante (R1, phase 0 §3).
+
+    ``ingested_at`` = le plus récent de la fenêtre au moment de l'émission : base de
+    la latence de R1 (légère sous-estimation, phase 0 §4).
+    """
+    fenetre = F.window(F.col("event_time"), cfg.window.text, cfg.slide.text)
+    return (
+        tx.where(F.col("type") == "TRANSFER")
+        .groupBy(F.col("sender_id"), fenetre.alias("fenetre"))
+        .agg(
+            F.count(F.lit(1)).alias("nb_transferts"),
+            F.sum("amount_xof").alias("montant_total_xof"),
+            F.max("ingested_at").alias("ingested_at"),
+        )
+        .select(
+            "sender_id",
+            F.col("fenetre.start").alias("window_start"),
+            F.col("fenetre.end").alias("window_end"),
+            "nb_transferts",
+            "montant_total_xof",
+            "ingested_at",
+        )
+    )
+
+
+def r1_alerts(windows: DataFrame, cfg: R1Config) -> DataFrame:
+    """Fenêtres où nb_transferts > threshold (strict), au schéma de alerts_r1_staging.
+
+    ``details`` : compteur **numérique** (``alerts_r1_compteur``) et seuils appliqués.
+    """
+    details = F.struct(
+        F.col("nb_transferts").cast("int").alias("nb_transferts"),
+        F.col("montant_total_xof").alias("montant_total_xof"),
+        F.lit(cfg.threshold).alias("seuil"),
+        F.lit(cfg.window.text).alias("fenetre"),
+        F.lit(cfg.slide.text).alias("pas"),
+    )
+    return windows.where(F.col("nb_transferts") > F.lit(cfg.threshold)).select(
+        alert_id_r1(F.col("sender_id"), F.col("window_start")).alias("alert_id"),
+        F.col("sender_id"),
+        F.lit(SEVERITY_R1).alias("severity"),
+        F.col("window_start"),
+        F.col("window_end"),
+        F.col("ingested_at"),
+        F.to_json(details).alias("details"),
+    )
+
+
+def kpi_windows(tx: DataFrame, cfg: KpiConfig) -> DataFrame:
+    """Transactions valides par fenêtre fixe, région et canal (tous types, F18)."""
+    fenetre = F.window(F.col("event_time"), cfg.window.text)
+    return (
+        tx.groupBy(fenetre.alias("fenetre"), F.col("region"), F.col("channel"))
+        .agg(
+            F.count(F.lit(1)).cast("int").alias("nb_transactions"),
+            F.sum("amount_xof").alias("montant_total_xof"),
+        )
+        .select(F.col("fenetre.start").alias("window_start"), *KPI_COLUMNS[1:])
+    )

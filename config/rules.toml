@@ -3,6 +3,25 @@
 # Le job les lit au démarrage ; une clé manquante ou une valeur invalide l'arrête.
 # Le générateur ne lit pas ce fichier : générateur et règles sont indépendants.
 
+# R1 – rafale : nombre de TRANSFER d'un même client dans une fenêtre glissante
+# > threshold (strict ; 6 transferts ou plus avec threshold = 5). Durées au format
+# Spark. Avec 2 min et un pas de 30 s, une rafale de 90 s au plus tient toujours
+# entière dans une fenêtre (cadrage phase 0, exercice 1).
+[r1]
+window = "2 minutes"
+slide = "30 seconds"
+threshold = 5
+
+# Indicateurs par minute : fenêtre fixe sur event_time, par région et canal.
+[kpi]
+window = "1 minute"
+
+# Watermark commun à R1 et kpi_minute : retard toléré sur event_time.
+# Modifier window, slide ou watermark impose make reset (état Spark) ; threshold
+# filtre seulement la sortie de R1 et peut changer sans reset.
+[streaming]
+watermark = "10 minutes"
+
 # R2 – montant anormal : montant sortant > facteur × médiane du client (strict),
 # montant ≥ plancher (inclusif), au moins min_history transactions dans le profil.
 [r2]

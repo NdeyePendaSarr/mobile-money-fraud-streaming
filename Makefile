@@ -111,8 +111,10 @@ check-image: env
 test:
 	uv run pytest -q -m "not integration"
 
-test-integration: env ## Tests d'intégration (services démarrés ; écrit un run en base)
-	$(UV_RUN) pytest -q -m integration
+# Ordre imposé : streaming/ d'abord (test de la phase 5 daté de la veille, puis J12),
+# le générateur ensuite : ses événements datés d'aujourd'hui font avancer le watermark
+test-integration: env ## Tests d'intégration (job allumé ; écrit en base, puis make reset)
+	$(UV_RUN) pytest -q -m integration streaming/tests producer/tests tests
 
-infra: env ## Ports publiés, topics, 11 tables, detected_at immuable (services démarrés)
+infra: env ## Ports publiés, topics, 14 tables, detected_at immuable (services démarrés)
 	$(UV_RUN) python -m scripts.check_infra
